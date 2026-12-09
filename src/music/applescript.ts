@@ -183,8 +183,6 @@ async function isMusicRunning(): Promise<boolean> {
 export const STATUS_LOOP_SCRIPT = `
 ObjC.import('Foundation');
 var sep = String.fromCharCode(30);
-var host = Application.currentApplication();
-host.includeStandardAdditions = true;
 var music = Application('Music');
 
 function read(fn) {
@@ -229,8 +227,10 @@ while (true) {
 			];
 		}
 	} catch (e) {}
-	console.log(fields.join(sep).replace(/[\\r\\n]/g, ' '));
-	host.delay(1);
+	try {
+		console.log(fields.join(sep).replace(/[\\r\\n]/g, ' '));
+	} catch (e) {}
+	$.NSThread.sleepForTimeInterval(1);
 }
 `;
 
