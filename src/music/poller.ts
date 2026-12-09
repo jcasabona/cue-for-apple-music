@@ -1,38 +1,54 @@
+import { type ChildProcess, spawn } from "node:child_process";
+
 import streamDeck from "@elgato/streamdeck";
 
-import { getLastRawStatus, getStatus, type MusicStatus } from "./applescript.js";
+import {
+	getLastRawStatus,
+	parseStatusLine,
+	reportStatusError,
+	STATUS_LOOP_SCRIPT,
+	type MusicStatus,
+} from "./applescript.js";
 
 /** Listener invoked with each new status snapshot. */
 type Listener = (status: MusicStatus) => void;
 
-/** How often to poll Music while at least one action is visible. */
-const POLL_INTERVAL_MS = 1_000;
+/** Restart backoff bounds for the status child. */
+const RESTART_MIN_MS = 1_000;
+const RESTART_MAX_MS = 30_000;
 
-/**
- * How often to poll while Music is not running. Backing off avoids spawning an osascript
- * process every second for a user who simply does not have Music open.
- */
-const IDLE_INTERVAL_MS = 5_000;
+/** A child that survives this long is considered healthy and resets the backoff. */
+const HEALTHY_AFTER_MS = 10_000;
+
+/** How long refresh() waits for a fresh line before giving up. */
+const REFRESH_TIMEOUT_MS = 2_500;
 
 /**
  * A single shared poller for the whole plugin.
  *
- * Every visible action subscribes to this rather than running its own timer. With eight
- * actions on a page that is the difference between one osascript process per second and
- * eight -- and the Marketplace guidelines cap plugins at ten updates per second.
- *
- * The timer only runs while at least one action is subscribed, so a plugin sitting on an
- * unopened profile page costs nothing.
+ * Every visible action subscribes to this. While at least one is subscribed, ONE long-running
+ * `osascript -l JavaScript` child polls Music about once a second and writes one line per
+ * poll to stderr. When the last subscriber leaves, the child is killed. If it exits
+ * unexpectedly it is restarted with exponential backoff, so it can never spawn in a tight loop.
  */
 class MusicPoller {
 	/** Active subscribers. */
 	readonly #listeners = new Set<Listener>();
 
-	/** Handle for the scheduled poll, or undefined when idle. */
-	#timer: NodeJS.Timeout | undefined;
+	/** The status child, or undefined when stopped. */
+	#child: ChildProcess | undefined;
 
-	/** True while a poll is in flight, to stop slow osascript calls from stacking up. */
-	#polling = false;
+	/** Pending restart timer. */
+	#restartTimer: NodeJS.Timeout | undefined;
+
+	/** Current restart delay. */
+	#backoff = RESTART_MIN_MS;
+
+	/** Partial stderr line carried between chunks. */
+	#buffer = "";
+
+	/** Resolvers waiting for the next status line. */
+	readonly #waiters = new Set<() => void>();
 
 	/** The most recent snapshot, replayed to new subscribers so keys render immediately. */
 	#last: MusicStatus | undefined;
@@ -46,6 +62,19 @@ class MusicPoller {
 	 */
 	#unreadable = "";
 
+	public constructor() {
+		const kill = (): void => this.#killChild();
+		process.once("exit", kill);
+		process.once("SIGINT", () => {
+			kill();
+			process.exit(0);
+		});
+		process.once("SIGTERM", () => {
+			kill();
+			process.exit(0);
+		});
+	}
+
 	/**
 	 * The last snapshot seen, or undefined if Music has not been polled yet.
 	 * @returns The cached status.
@@ -55,7 +84,7 @@ class MusicPoller {
 	}
 
 	/**
-	 * Subscribes to status updates, starting the poll loop if it is not already running.
+	 * Subscribes to status updates, starting the status child if it is not already running.
 	 * @param listener Called on every poll.
 	 * @returns A function that unsubscribes.
 	 */
@@ -78,99 +107,167 @@ class MusicPoller {
 	}
 
 	/**
-	 * Polls immediately, outside the normal schedule.
+	 * Waits for the next status line, after a short delay for Music to apply a command.
 	 *
-	 * Called right after a command so the UI reflects the change without waiting up to a
-	 * second. Music applies commands asynchronously, so we give it a short grace period.
-	 * @param delayMs How long to wait before reading, letting Music settle.
+	 * Called right after a command so callers can read the result. The loop polls on its own
+	 * schedule, so this waits for the next line instead of spawning anything. Resolves
+	 * immediately when nothing is subscribed.
+	 * @param delayMs How long to wait before listening, letting Music settle.
 	 */
 	public async refresh(delayMs = 150): Promise<void> {
 		if (delayMs > 0) {
 			await new Promise((resolve) => setTimeout(resolve, delayMs));
 		}
 
-		await this.#poll();
-	}
-
-	/** Starts the poll loop if it is not already running. */
-	#start(): void {
-		if (this.#timer !== undefined) {
+		if (this.#child === undefined) {
 			return;
 		}
 
-		void this.#poll();
-		this.#schedule(POLL_INTERVAL_MS);
+		await new Promise<void>((resolve) => {
+			const done = (): void => {
+				clearTimeout(timer);
+				this.#waiters.delete(done);
+				resolve();
+			};
+			const timer = setTimeout(done, REFRESH_TIMEOUT_MS);
+			this.#waiters.add(done);
+		});
 	}
 
-	/** Stops the poll loop and clears the cache. */
-	#stop(): void {
-		if (this.#timer !== undefined) {
-			clearTimeout(this.#timer);
-			this.#timer = undefined;
+	/** Starts the status child if it is not already running or pending restart. */
+	#start(): void {
+		if (this.#child !== undefined || this.#restartTimer !== undefined) {
+			return;
 		}
 
+		const startedAt = Date.now();
+		const child = spawn("/usr/bin/osascript", ["-l", "JavaScript", "-e", STATUS_LOOP_SCRIPT], {
+			stdio: ["ignore", "ignore", "pipe"],
+		});
+		this.#child = child;
+		this.#buffer = "";
+
+		// JXA console.log writes to stderr. Chunks may split lines, so buffer the remainder.
+		child.stderr?.setEncoding("utf8");
+		child.stderr?.on("data", (chunk: string) => {
+			this.#buffer += chunk;
+			let newline = this.#buffer.indexOf("\n");
+			while (newline !== -1) {
+				const line = this.#buffer.slice(0, newline).replace(/\r$/, "");
+				this.#buffer = this.#buffer.slice(newline + 1);
+				this.#onLine(line);
+				newline = this.#buffer.indexOf("\n");
+			}
+		});
+
+		child.on("error", (err) => {
+			reportStatusError("Status poller", err.message);
+		});
+
+		child.on("exit", (code, signal) => {
+			if (this.#child !== child) {
+				return;
+			}
+
+			this.#child = undefined;
+			if (this.#listeners.size === 0) {
+				return;
+			}
+
+			if (Date.now() - startedAt > HEALTHY_AFTER_MS) {
+				this.#backoff = RESTART_MIN_MS;
+			}
+
+			streamDeck.logger.warn(
+				`Status poller exited (code ${code}, signal ${signal}); restarting in ${this.#backoff}ms`,
+			);
+			this.#restartTimer = setTimeout(() => {
+				this.#restartTimer = undefined;
+				if (this.#listeners.size > 0) {
+					this.#start();
+				}
+			}, this.#backoff);
+			this.#backoff = Math.min(this.#backoff * 2, RESTART_MAX_MS);
+		});
+	}
+
+	/** Stops the child and clears the cache. */
+	#stop(): void {
+		if (this.#restartTimer !== undefined) {
+			clearTimeout(this.#restartTimer);
+			this.#restartTimer = undefined;
+		}
+
+		this.#killChild();
 		this.#last = undefined;
+		this.#backoff = RESTART_MIN_MS;
+		for (const done of [...this.#waiters]) {
+			done();
+		}
+	}
+
+	/** Kills the status child, if any, without triggering a restart. */
+	#killChild(): void {
+		const child = this.#child;
+		this.#child = undefined;
+		child?.kill("SIGTERM");
 	}
 
 	/**
-	 * Schedules the next poll.
-	 * @param delay Milliseconds until the next poll.
+	 * Handles one line from the child.
+	 * @param line A complete stderr line.
 	 */
-	#schedule(delay: number): void {
-		if (this.#timer !== undefined) {
-			clearTimeout(this.#timer);
-		}
-
-		this.#timer = setTimeout(() => {
-			void this.#poll().then(() => {
-				if (this.#listeners.size > 0) {
-					this.#schedule(this.#last?.running === false ? IDLE_INTERVAL_MS : POLL_INTERVAL_MS);
-				}
-			});
-		}, delay);
-	}
-
-	/** Reads Music once and fans the result out to every subscriber. */
-	async #poll(): Promise<void> {
-		if (this.#polling) {
+	#onLine(line: string): void {
+		if (line === "") {
 			return;
 		}
 
-		this.#polling = true;
-		try {
-			const status = await getStatus();
-			this.#last = status;
+		const status = parseStatusLine(line);
+		if (status === undefined) {
+			// Not a status line: a script error. Log it once.
+			reportStatusError("Status poller", line);
+			return;
+		}
 
-			const unreadable = [
-				status.shuffle === undefined ? "shuffle" : "",
-				status.repeat === undefined ? "repeat" : "",
-				status.favorited === undefined ? "favorited" : "",
-				status.running && status.title === undefined ? "title" : "",
-				status.running && status.trackId === "" ? "trackId" : "",
-			]
-				.filter(Boolean)
-				.join(",");
+		this.#publish(status);
+	}
 
-			if (unreadable !== this.#unreadable) {
-				this.#unreadable = unreadable;
-				streamDeck.logger.info(
-					unreadable === ""
-						? `Music is reporting every field. Raw: ${getLastRawStatus()}`
-						: `Music will not report: ${unreadable}. Raw: ${getLastRawStatus()}`,
-				);
+	/**
+	 * Stores a snapshot and fans it out to every subscriber.
+	 * @param status The new snapshot.
+	 */
+	#publish(status: MusicStatus): void {
+		this.#last = status;
+
+		const unreadable = [
+			status.shuffle === undefined ? "shuffle" : "",
+			status.repeat === undefined ? "repeat" : "",
+			status.favorited === undefined ? "favorited" : "",
+			status.running && status.title === undefined ? "title" : "",
+			status.running && status.trackId === "" ? "trackId" : "",
+		]
+			.filter(Boolean)
+			.join(",");
+
+		if (unreadable !== this.#unreadable) {
+			this.#unreadable = unreadable;
+			streamDeck.logger.info(
+				unreadable === ""
+					? `Music is reporting every field. Raw: ${getLastRawStatus()}`
+					: `Music will not report: ${unreadable}. Raw: ${getLastRawStatus()}`,
+			);
+		}
+
+		for (const listener of this.#listeners) {
+			try {
+				listener(status);
+			} catch (err) {
+				streamDeck.logger.error("Status listener threw", err);
 			}
+		}
 
-			for (const listener of this.#listeners) {
-				try {
-					listener(status);
-				} catch (err) {
-					streamDeck.logger.error("Status listener threw", err);
-				}
-			}
-		} catch (err) {
-			streamDeck.logger.error("Failed to poll Music", err);
-		} finally {
-			this.#polling = false;
+		for (const done of [...this.#waiters]) {
+			done();
 		}
 	}
 }

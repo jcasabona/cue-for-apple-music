@@ -164,10 +164,7 @@ function osascript(script: string, context: string, timeoutMs?: number): Promise
 }
 
 /**
- * Whether the Music app is currently running.
- *
- * Asked of the process table rather than of AppleScript, so a closed Music costs one cheap
- * `pgrep` instead of an AppleScript compile against an app that is not there.
+ * Whether the Music app is currently running. Used only for on-demand reads (never polled).
  * @returns True when Music is running.
  */
 async function isMusicRunning(): Promise<boolean> {
@@ -175,89 +172,70 @@ async function isMusicRunning(): Promise<boolean> {
 }
 
 /**
- * Reads everything in a single osascript invocation.
+ * Long-running JXA status loop, run as ONE `osascript -l JavaScript` child for the poller's
+ * lifetime. Spawning osascript per poll opens and closes a WindowServer connection each time;
+ * one process opens it once.
  *
- * One process per poll rather than one per property: spawning osascript costs ~40ms, and the
- * Marketplace guidelines cap plugins at 10 updates per second.
- *
- * Variables are spelled out in full. Short names like `st` are a needless gamble against
- * AppleScript's terminology resolution, which will happily reinterpret a two-letter
- * identifier that collides with a scripting addition's vocabulary.
+ * Writes one line per poll via `console.log`, which JXA sends to stderr. Fields are joined by
+ * character id 30 in the same order the parser expects. `running()` is checked first so Music
+ * is never launched; when it is not running every field is empty.
  */
-const STATUS_SCRIPT = `
-set fieldSeparator to (character id 30)
+export const STATUS_LOOP_SCRIPT = `
+ObjC.import('Foundation');
+var sep = String.fromCharCode(30);
+var host = Application.currentApplication();
+host.includeStandardAdditions = true;
+var music = Application('Music');
 
-set playerStateText to ""
-set volumeText to ""
-set positionText to ""
-set durationText to ""
-set trackTitle to ""
-set trackArtist to ""
-set trackAlbum to ""
-set shuffleText to ""
-set repeatText to ""
-set favoriteText to ""
-set trackIdentifier to ""
-set playlistName to ""
+function read(fn) {
+	try {
+		var v = fn();
+		return v === undefined || v === null ? '' : String(v);
+	} catch (e) {
+		return '';
+	}
+}
 
-tell application "Music"
-	try
-		set playerStateText to (player state as text)
-	end try
-	try
-		set volumeText to (sound volume as text)
-	end try
-	try
-		set positionText to (player position as text)
-	end try
-	try
-		if shuffle enabled then
-			set shuffleText to "1"
-		else
-			set shuffleText to "0"
-		end if
-	end try
-	try
-		set repeatText to (song repeat as text)
-	end try
+function bool(fn) {
+	try {
+		return fn() ? '1' : '0';
+	} catch (e) {
+		return '';
+	}
+}
 
-	try
-		set trackTitle to (name of current track)
-	end try
-	try
-		set trackArtist to (artist of current track)
-	end try
-	try
-		set trackAlbum to (album of current track)
-	end try
-	try
-		set durationText to (duration of current track as text)
-	end try
-	try
-		set trackIdentifier to (persistent ID of current track)
-	end try
-	try
-		set playlistName to (name of current playlist)
-	end try
-	try
-		if (favorited of current track) then
-			set favoriteText to "1"
-		else
-			set favoriteText to "0"
-		end if
-	on error
-		try
-			if (loved of current track) then
-				set favoriteText to "1"
-			else
-				set favoriteText to "0"
-			end if
-		end try
-	end try
-end tell
-
-return playerStateText & fieldSeparator & volumeText & fieldSeparator & positionText & fieldSeparator & durationText & fieldSeparator & trackTitle & fieldSeparator & trackArtist & fieldSeparator & trackAlbum & fieldSeparator & shuffleText & fieldSeparator & repeatText & fieldSeparator & favoriteText & fieldSeparator & trackIdentifier & fieldSeparator & playlistName
+while (true) {
+	var fields = ['', '', '', '', '', '', '', '', '', '', '', ''];
+	try {
+		if (music.running()) {
+			var track = music.currentTrack;
+			var fav = bool(function () { return track.favorited(); });
+			if (fav === '') {
+				fav = bool(function () { return track.loved(); });
+			}
+			fields = [
+				read(function () { return music.playerState(); }),
+				read(function () { return music.soundVolume(); }),
+				read(function () { return music.playerPosition(); }),
+				read(function () { return track.duration(); }),
+				read(function () { return track.name(); }),
+				read(function () { return track.artist(); }),
+				read(function () { return track.album(); }),
+				bool(function () { return music.shuffleEnabled(); }),
+				read(function () { return music.songRepeat(); }),
+				fav,
+				read(function () { return track.persistentID(); }),
+				read(function () { return music.currentPlaylist.name(); })
+			];
+		}
+	} catch (e) {}
+	console.log(fields.join(sep).replace(/[\\r\\n]/g, ' '));
+	host.delay(1);
+}
 `;
+
+/** Number of fields in a status line. */
+const STATUS_FIELD_COUNT = 12;
 
 /**
  * Parses Music's `player state`.
@@ -310,28 +288,26 @@ function toNumber(raw: string | undefined): number | undefined {
 }
 
 /**
- * Reads the current state of the Music app.
- * @returns A snapshot; never rejects.
+ * Parses one line from the status loop.
+ * @param line A line of separator-delimited fields, without the trailing newline.
+ * @returns A snapshot, or undefined if the line is not a status line (e.g. a script error).
  */
-export async function getStatus(): Promise<MusicStatus> {
-	if (!(await isMusicRunning())) {
-		lastRawStatus = "";
+export function parseStatusLine(line: string): MusicStatus | undefined {
+	const parts = line.split(SEP);
+	if (parts.length !== STATUS_FIELD_COUNT) {
+		return undefined;
+	}
+
+	lastRawStatus = line;
+	const [state, volume, position, duration, title, artist, album, shuffle, repeat, favorited, trackId, playlist] =
+		parts as [string, string, string, string, string, string, string, string, string, string, string, string];
+
+	// Empty player state means the script found Music not running.
+	if (state === "") {
 		return { ...OFFLINE };
 	}
 
-	const out = await osascript(STATUS_SCRIPT, "Reading Music status");
-	lastRawStatus = out ?? "";
-
-	if (out === undefined) {
-		// Music is running but would not answer. Reporting it as closed would be a lie that
-		// silently zeroes every control.
-		return { ...OFFLINE, running: true };
-	}
-
-	const [state, volume, position, duration, title, artist, album, shuffle, repeat, favorited, trackId, playlist] =
-		out.split(SEP);
-
-	const playerState = toPlayerState(state ?? "");
+	const playerState = toPlayerState(state);
 
 	return {
 		running: true,
@@ -346,9 +322,18 @@ export async function getStatus(): Promise<MusicStatus> {
 		repeat: repeat ? toRepeatMode(repeat) : undefined,
 		favorited: favorited ? favorited === "1" : undefined,
 		playlist: playlist || undefined,
-		trackId: trackId ?? "",
+		trackId,
 		metadataUnavailable: playerState === "playing" && !title,
 	};
+}
+
+/**
+ * Logs a failure once per distinct message (exported for the poller's child-process errors).
+ * @param context What was being attempted.
+ * @param detail The error text.
+ */
+export function reportStatusError(context: string, detail: string): void {
+	reportOnce(context, detail);
 }
 
 /**
