@@ -9,7 +9,7 @@
 	"CategoryIcon": "imgs/plugin/category-icon",
 	"Icon": "imgs/plugin/marketplace",
 	"URL": "https://casabona.org",
-	"SDKVersion": 2,
+	"SDKVersion": 3,
 	"CodePath": "bin/plugin.js",
 	"Nodejs": {
 		"Version": "24"
